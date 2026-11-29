@@ -1,4 +1,4 @@
-/*! mss-aframe-kit v2.2.0 */
+/*! mss-aframe-kit v2.3.0 */
 (function(global, factory) {
   typeof exports === "object" && typeof module !== "undefined" ? factory(exports) : typeof define === "function" && define.amd ? define(["exports"], factory) : (global = typeof globalThis !== "undefined" ? globalThis : global || self, factory(global.MSSAFrameKit = {}));
 })(this, function(exports2) {
@@ -841,6 +841,511 @@
   const __vite_glob_0_2 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
+  const movementSpeedModifierComponent = {
+    schema: {
+      enabled: { type: "boolean", default: true },
+      multiplier: { type: "number", default: 1.5 },
+      // Multiplier to apply when active
+      joystickEnabled: { type: "boolean", default: true },
+      // If true, left joystick click controls whether the multiplier is active
+      keyboardEnabled: { type: "boolean", default: true },
+      // If true, holding left shift and W on desktop controls whether the multiplier is active
+      leftController: { type: "selector", default: '[oculus-touch-controls*="hand: left"], [oculus-touch-controls*="hand:left"], [meta-touch-controls*="hand: left"], [meta-touch-controls*="hand:left"], [hand-controls*="hand: left"], [hand-controls*="hand:left"]' },
+      // Selector for left controller
+      linesEnabled: { type: "boolean", default: true },
+      // Show speed lines while the applied multiplier is above 1
+      lineColor: { type: "color", default: "#ffffff" },
+      // Color of the speed lines
+      lineCount: { type: "number", default: 16 },
+      // Number of speed line entities to create
+      lineOpacity: { type: "number", default: 0.1 },
+      // Opacity of visible speed lines
+      lineDistance: { type: "number", default: 0.5 },
+      // Distance (meters) in front of the camera for speed lines
+      linePatternInterval: { type: "number", default: 100 },
+      // Time in ms between random speed line pattern changes
+      boostSound: { type: "selector", default: "" }
+      // Optional entity with sound component to play when multiplier increases
+    },
+    init: function() {
+      if (!this.data.enabled) return;
+      this.baseMovementControlsSpeed = null;
+      this.baseArmSwingSpeedFactor = null;
+      this.joystickActive = false;
+      this.keyboardShiftActive = false;
+      this.keyboardForwardActive = false;
+      this.manualBoostActive = false;
+      this.currentAppliedMultiplier = 1;
+      this.axisX = 0;
+      this.axisY = 0;
+      this.touchCount = 0;
+      this.timeSinceLastLinePattern = 0;
+      this.onThumbstickDown = this.onThumbstickDown.bind(this);
+      this.onAxisMove = this.onAxisMove.bind(this);
+      this.onKeyDown = this.onKeyDown.bind(this);
+      this.onKeyUp = this.onKeyUp.bind(this);
+      this.onWindowBlur = this.onWindowBlur.bind(this);
+      this.onTouchStart = this.onTouchStart.bind(this);
+      this.onTouchEnd = this.onTouchEnd.bind(this);
+      this.leftControllerEl = this.data.leftController;
+      this.addLeftControllerListeners();
+      this.addKeyboardListeners();
+      this.addTouchListeners();
+      this.lineContainer = null;
+      this.lineElements = [];
+      this.createSpeedLines();
+      this.cacheBaseSpeeds();
+    },
+    update: function(oldData) {
+      if (!this.data.enabled) {
+        this.resetSpeeds();
+        this.setSpeedLinesVisible(false);
+        return;
+      }
+      if (oldData.leftController !== this.data.leftController) {
+        this.removeLeftControllerListeners();
+        this.joystickActive = false;
+        this.leftControllerEl = this.data.leftController;
+        this.addLeftControllerListeners();
+      }
+      if (oldData.keyboardEnabled && !this.data.keyboardEnabled) {
+        this.keyboardShiftActive = false;
+        this.keyboardForwardActive = false;
+      }
+      if (oldData.lineCount !== this.data.lineCount || oldData.lineDistance !== this.data.lineDistance || oldData.linePatternInterval !== this.data.linePatternInterval) {
+        this.removeSpeedLines();
+        this.createSpeedLines();
+      }
+      if (oldData.lineColor !== this.data.lineColor) {
+        this.updateSpeedLineColor();
+      }
+      this.cacheBaseSpeeds();
+      this.applySpeedMultiplier();
+    },
+    tick: function(time, timeDelta) {
+      if (!this.data.enabled) return;
+      if (this.data.joystickEnabled && this.joystickActive && !this.isJoystickForward()) {
+        this.joystickActive = false;
+        this.applySpeedMultiplier();
+      }
+      this.updateSpeedLines(time, timeDelta);
+    },
+    remove: function() {
+      this.removeLeftControllerListeners();
+      this.removeKeyboardListeners();
+      this.removeTouchListeners();
+      this.resetSpeeds();
+      this.removeSpeedLines();
+    },
+    /**
+     * Add left controller input listeners
+     *
+     * Adds the left joystick click and axis listeners to the left controller.
+     */
+    addLeftControllerListeners: function() {
+      if (!this.leftControllerEl || !this.data.joystickEnabled) return;
+      this.leftControllerEl.addEventListener("thumbstickdown", this.onThumbstickDown);
+      this.leftControllerEl.addEventListener("axismove", this.onAxisMove);
+    },
+    /**
+     * Remove left controller input listeners
+     *
+     * Removes the left joystick click and axis listeners from the left controller.
+     */
+    removeLeftControllerListeners: function() {
+      if (!this.leftControllerEl) return;
+      this.leftControllerEl.removeEventListener("thumbstickdown", this.onThumbstickDown);
+      this.leftControllerEl.removeEventListener("axismove", this.onAxisMove);
+    },
+    /**
+     * Add keyboard listeners
+     *
+     * Adds desktop keyboard listeners so holding left shift and W enables the boost.
+     */
+    addKeyboardListeners: function() {
+      window.addEventListener("keydown", this.onKeyDown);
+      window.addEventListener("keyup", this.onKeyUp);
+      window.addEventListener("blur", this.onWindowBlur);
+    },
+    /**
+     * Remove keyboard listeners
+     *
+     * Removes the desktop keyboard listeners used for keyboard sprint.
+     */
+    removeKeyboardListeners: function() {
+      window.removeEventListener("keydown", this.onKeyDown);
+      window.removeEventListener("keyup", this.onKeyUp);
+      window.removeEventListener("blur", this.onWindowBlur);
+    },
+    /**
+     * Add touch listeners
+     *
+     * Adds touch listeners to track the number of fingers on the screen for mobile movement.
+     */
+    addTouchListeners: function() {
+      window.addEventListener("touchstart", this.onTouchStart);
+      window.addEventListener("touchend", this.onTouchEnd);
+      window.addEventListener("touchcancel", this.onTouchEnd);
+    },
+    /**
+     * Remove touch listeners
+     *
+     * Removes the touch listeners used for mobile movement tracking.
+     */
+    removeTouchListeners: function() {
+      window.removeEventListener("touchstart", this.onTouchStart);
+      window.removeEventListener("touchend", this.onTouchEnd);
+      window.removeEventListener("touchcancel", this.onTouchEnd);
+    },
+    /**
+     * Thumbstick down handler
+     *
+     * Activates boost only when the left joystick is clicked while it is being pushed forward at all.
+     */
+    onThumbstickDown: function() {
+      if (!this.data.joystickEnabled || !this.isJoystickForward()) return;
+      this.joystickActive = true;
+      this.applySpeedMultiplier();
+    },
+    /**
+     * Axis move handler
+     *
+     * Stores the latest joystick axis values so we can make sure the boost can stay active while the stick is forward.
+     *
+     * @param {Event} event The controller axis event.
+     */
+    onAxisMove: function(event) {
+      const axis = event.detail.axis || [];
+      this.axisX = axis[2] || 0;
+      this.axisY = axis[3] || 0;
+    },
+    /**
+     * Key down handler
+     *
+     * Tracks desktop sprint keys so boost is active only while left shift and W are both held.
+     *
+     * @param {KeyboardEvent} event The keyboard event.
+     */
+    onKeyDown: function(event) {
+      const wasKeyboardBoostActive = this.keyboardShiftActive && this.keyboardForwardActive;
+      let boostKeysChangedState = false;
+      if (event.code === "ShiftLeft" && !this.keyboardShiftActive) {
+        this.keyboardShiftActive = true;
+        boostKeysChangedState = true;
+      }
+      if (event.code === "KeyW" && !this.keyboardForwardActive) {
+        this.keyboardForwardActive = true;
+        boostKeysChangedState = true;
+      }
+      if (!boostKeysChangedState) return;
+      const isKeyboardBoostActive = this.keyboardShiftActive && this.keyboardForwardActive;
+      if (wasKeyboardBoostActive !== isKeyboardBoostActive) {
+        this.applySpeedMultiplier();
+      }
+    },
+    /**
+     * Key up handler
+     *
+     * Deactivates boost when either desktop sprint key is released.
+     *
+     * @param {KeyboardEvent} event The keyboard event.
+     */
+    onKeyUp: function(event) {
+      const wasKeyboardBoostActive = this.keyboardShiftActive && this.keyboardForwardActive;
+      let boostKeysChangedState = false;
+      if (event.code === "ShiftLeft" && this.keyboardShiftActive) {
+        this.keyboardShiftActive = false;
+        boostKeysChangedState = true;
+      }
+      if (event.code === "KeyW" && this.keyboardForwardActive) {
+        this.keyboardForwardActive = false;
+        boostKeysChangedState = true;
+      }
+      if (!boostKeysChangedState) return;
+      const isKeyboardBoostActive = this.keyboardShiftActive && this.keyboardForwardActive;
+      if (wasKeyboardBoostActive !== isKeyboardBoostActive) {
+        this.applySpeedMultiplier();
+      }
+    },
+    /**
+     * Window blur handler
+     *
+     * Clears held keyboard sprint state if the window loses focus.
+     */
+    onWindowBlur: function() {
+      if (!this.keyboardShiftActive && !this.keyboardForwardActive && this.touchCount === 0) return;
+      this.keyboardShiftActive = false;
+      this.keyboardForwardActive = false;
+      this.touchCount = 0;
+      this.applySpeedMultiplier();
+    },
+    /**
+     * Touch start handler
+     *
+     * Tracks the number of fingers on the screen to detect forward or backward movement on mobile.
+     *
+     * @param {TouchEvent} event The touch event.
+     */
+    onTouchStart: function(event) {
+      this.touchCount = event.touches.length;
+      this.syncSpeedLinesVisibility();
+    },
+    /**
+     * Touch end handler
+     *
+     * Tracks the number of fingers on the screen to detect when movement stops on mobile.
+     *
+     * @param {TouchEvent} event The touch event.
+     */
+    onTouchEnd: function(event) {
+      this.touchCount = event.touches.length;
+      this.syncSpeedLinesVisibility();
+    },
+    /**
+     * Is joystick forward
+     *
+     * Returns true when the left joystick is pushed forward at all.
+     *
+     * @returns {boolean} Whether the joystick is forward.
+     */
+    isJoystickForward: function() {
+      return this.axisY < 0;
+    },
+    /**
+     * Cache base speeds
+     *
+     * Stores the original movement speed values so the multiplier can be applied relative to those values.
+     */
+    cacheBaseSpeeds: function() {
+      const movementControls = this.el.components["movement-controls"];
+      const armSwingMovement = this.el.components["arm-swing-movement"];
+      if (movementControls && this.baseMovementControlsSpeed === null) {
+        this.baseMovementControlsSpeed = movementControls.data.speed;
+      }
+      if (armSwingMovement && this.baseArmSwingSpeedFactor === null) {
+        this.baseArmSwingSpeedFactor = armSwingMovement.data.speedFactor;
+      }
+    },
+    /**
+     * Get applied multiplier
+     *
+     * Returns the multiplier that should currently affect movement.
+     *
+     * @returns {number} The active movement multiplier.
+     */
+    getAppliedMultiplier: function() {
+      const controllerBoostActive = this.data.joystickEnabled && this.joystickActive;
+      const keyboardBoostActive = this.data.keyboardEnabled && this.keyboardShiftActive && this.keyboardForwardActive;
+      const manualBoostActive = this.manualBoostActive;
+      return controllerBoostActive || keyboardBoostActive || manualBoostActive ? this.data.multiplier : 1;
+    },
+    /**
+     * Check if moving forward
+     *
+     * Checks whether the player is currently moving forward by testing keyboard, joystick, and arm swing movement inputs to determine the active direction of travel.
+     *
+     * @returns {boolean} True if the player is moving forward using any input method, false otherwise.
+     */
+    isMovingForward: function() {
+      const armSwingMovement = this.el.components["arm-swing-movement"];
+      const keyboardMovingForward = this.keyboardForwardActive;
+      const joystickMovingForward = this.isJoystickForward();
+      const armSwingMovingForward = armSwingMovement && armSwingMovement.moving && !armSwingMovement.reverseHeld;
+      const touchMovingForward = this.touchCount === 1;
+      return keyboardMovingForward || joystickMovingForward || armSwingMovingForward || touchMovingForward;
+    },
+    /**
+     * Sync speed lines visibility
+     *
+     * Shows or hides the speed line effect based on whether speed lines are enabled, the active movement multiplier is greater than 1, and the player is currently moving forward.
+     *
+     * @returns {void} Does not return a value.
+     */
+    syncSpeedLinesVisibility: function() {
+      this.setSpeedLinesVisible(this.data.linesEnabled && this.currentAppliedMultiplier > 1 && this.isMovingForward());
+    },
+    /**
+     * Set manual boost active
+     *
+     * Allows another component to manually turn the multiplier on or off.
+     *
+     * @param {boolean} active Whether the manual boost should be active.
+     */
+    setManualBoost: function(active) {
+      const nextManualBoostState = !!active;
+      if (this.manualBoostActive === nextManualBoostState) return;
+      this.manualBoostActive = nextManualBoostState;
+      this.applySpeedMultiplier();
+    },
+    /**
+     * Apply speed multiplier
+     *
+     * Applies the current multiplier to supported movement components and toggles speed line visibility.
+     */
+    applySpeedMultiplier: function() {
+      const appliedMultiplier = this.getAppliedMultiplier();
+      const movementControls = this.el.components["movement-controls"];
+      const armSwingMovement = this.el.components["arm-swing-movement"];
+      const keyboardSprintCompensation = this.data.keyboardEnabled && this.keyboardShiftActive ? 0.5 : 1;
+      const canAffectMovement = movementControls && this.baseMovementControlsSpeed !== null || armSwingMovement && this.baseArmSwingSpeedFactor !== null;
+      const didAppliedMultiplierIncrease = appliedMultiplier > this.currentAppliedMultiplier;
+      this.currentAppliedMultiplier = appliedMultiplier;
+      if (movementControls && this.baseMovementControlsSpeed !== null) {
+        this.el.setAttribute("movement-controls", "speed", this.baseMovementControlsSpeed * keyboardSprintCompensation * appliedMultiplier);
+      }
+      if (armSwingMovement && this.baseArmSwingSpeedFactor !== null) {
+        this.el.setAttribute("arm-swing-movement", "speedFactor", this.baseArmSwingSpeedFactor * appliedMultiplier);
+      }
+      if (didAppliedMultiplierIncrease && canAffectMovement) {
+        this.playMultiplierSound();
+      }
+      this.syncSpeedLinesVisibility();
+    },
+    /**
+     * Reset speeds
+     *
+     * Restores supported movement components to their cached base speed values.
+     */
+    resetSpeeds: function() {
+      if (this.baseMovementControlsSpeed !== null && this.el.components["movement-controls"]) {
+        this.el.setAttribute("movement-controls", "speed", this.baseMovementControlsSpeed);
+      }
+      if (this.baseArmSwingSpeedFactor !== null && this.el.components["arm-swing-movement"]) {
+        this.el.setAttribute("arm-swing-movement", "speedFactor", this.baseArmSwingSpeedFactor);
+      }
+    },
+    /**
+     * Create speed lines
+     *
+     * Creates a camera-attached container with simple line objects arranged like a lampshade opening toward the camera.
+     */
+    createSpeedLines: function() {
+      var _a;
+      if (!this.data.linesEnabled) return;
+      const camera = ((_a = this.el.sceneEl.camera) == null ? void 0 : _a.el) || document.querySelector("[camera]");
+      if (!camera) return;
+      this.lineContainer = document.createElement("a-entity");
+      this.lineContainer.setAttribute("class", "movement-speed-lines");
+      this.lineContainer.setAttribute("position", `0 0 -${this.data.lineDistance}`);
+      this.lineContainer.setAttribute("visible", false);
+      camera.appendChild(this.lineContainer);
+      this.timeSinceLastLinePattern = 0;
+      for (let i = 0; i < this.data.lineCount; i++) {
+        const line = document.createElement("a-entity");
+        line.setAttribute("class", "movement-speed-line");
+        line.setAttribute("geometry", "primitive: icosahedron;");
+        line.setAttribute("scale", "0.003 0.15 0.002");
+        line.setAttribute("material", `color: ${this.data.lineColor}; transparent: true; opacity: 0; depthWrite: false;`);
+        this.lineContainer.appendChild(line);
+        this.lineElements.push({
+          el: line
+        });
+      }
+      this.randomizeSpeedLinePattern();
+    },
+    /**
+     * Remove speed lines
+     *
+     * Removes the camera-attached speed line container.
+     */
+    removeSpeedLines: function() {
+      var _a;
+      if ((_a = this.lineContainer) == null ? void 0 : _a.parentNode) {
+        this.lineContainer.parentNode.removeChild(this.lineContainer);
+      }
+      this.lineContainer = null;
+      this.lineElements = [];
+    },
+    /**
+     * Update speed line color
+     *
+     * Applies the configured line color to all existing speed line materials.
+     */
+    updateSpeedLineColor: function() {
+      for (const line of this.lineElements) {
+        line.el.setAttribute("material", "color", this.data.lineColor);
+      }
+    },
+    /**
+     * Set speed lines visible
+     *
+     * Shows or hides the speed line container.
+     *
+     * @param {boolean} visible Whether the speed lines should be visible.
+     */
+    setSpeedLinesVisible: function(visible) {
+      if (!this.lineContainer) return;
+      this.lineContainer.setAttribute("visible", visible);
+    },
+    /**
+     * Update speed lines
+     *
+     * Randomizes the speed line pattern a few times per second instead. The data property `linePatternInterval` controls how often the pattern changes in milliseconds.
+     *
+     * @param {number} time Current scene time.
+     * @param {number} timeDelta Time since the last frame.
+     */
+    updateSpeedLines: function(time, timeDelta) {
+      this.timeSinceLastLinePattern += timeDelta;
+      if (this.timeSinceLastLinePattern < this.data.linePatternInterval) return;
+      this.syncSpeedLinesVisibility();
+      if (!this.lineContainer || !this.lineContainer.getAttribute("visible")) return;
+      this.timeSinceLastLinePattern = 0;
+      this.randomizeSpeedLinePattern();
+    },
+    /**
+     * Randomize speed line pattern
+     *
+     * Places speed lines along an invisible tapered cone shape, like a lampshade opening toward the camera.
+     */
+    randomizeSpeedLinePattern: function() {
+      const backZ = -0.45;
+      const frontZ = 0.05;
+      const frontRadius = 0.85;
+      const backRadius = 0.42;
+      for (const line of this.lineElements) {
+        const shouldShow = Math.random() > 0.35;
+        if (!shouldShow) {
+          line.el.setAttribute("material", "opacity", 0);
+          continue;
+        }
+        const angle = Math.random() * Math.PI * 2;
+        const depthPercent = Math.random();
+        const z = frontZ + (backZ - frontZ) * depthPercent;
+        const radius = frontRadius + (backRadius - frontRadius) * depthPercent;
+        const x = Math.cos(angle) * radius;
+        const y = Math.sin(angle) * radius;
+        const nextDepthPercent = Math.min(1, depthPercent + 0.2);
+        const nextZ = frontZ + (backZ - frontZ) * nextDepthPercent;
+        const nextRadius = frontRadius + (backRadius - frontRadius) * nextDepthPercent;
+        const nextX = Math.cos(angle) * nextRadius;
+        const nextY = Math.sin(angle) * nextRadius;
+        const direction = new THREE.Vector3(nextX - x, nextY - y, nextZ - z).normalize();
+        const quaternion = new THREE.Quaternion();
+        quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+        line.el.object3D.position.set(x, y, z);
+        line.el.object3D.quaternion.copy(quaternion);
+        line.el.setAttribute("material", "opacity", this.data.lineOpacity);
+      }
+    },
+    /**
+     * Play multiplier sound
+     *
+     * Plays the optional speed boost sound when the multiplier increases.
+     */
+    playMultiplierSound: function() {
+      var _a;
+      const soundEntity = this.data.boostSound;
+      const soundComponent = (_a = soundEntity == null ? void 0 : soundEntity.components) == null ? void 0 : _a.sound;
+      if (!soundComponent) return;
+      soundComponent.stopSound();
+      soundComponent.playSound();
+    }
+  };
+  AFRAME.registerComponent("movement-speed-modifier", movementSpeedModifierComponent);
+  const __vite_glob_0_3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+    __proto__: null
+  }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("music-player", {
     schema: {
       songs: { type: "array", default: [] },
@@ -988,7 +1493,7 @@
       });
     }
   });
-  const __vite_glob_0_3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_4 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("post-model-load-refresh", {
@@ -1042,7 +1547,7 @@
       }, 5e3);
     }
   });
-  const __vite_glob_0_4 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_5 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("raycaster-listener", {
@@ -1076,25 +1581,141 @@
       });
     }
   });
-  const __vite_glob_0_5 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_6 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("raycaster-manager", {
+    schema: {
+      rayLength: { type: "number", default: 1.5 },
+      intersectionBuffer: { type: "number", default: 0.02 }
+    },
     init: function() {
       console.log("Raycaster Manager initialized");
       const leftController = document.querySelector("#left-hand");
       const rightController = document.querySelector("#right-hand");
+      this.handElements = {
+        left: { actualRay: null, styledRay: null },
+        right: { actualRay: null, styledRay: null }
+      };
       if (leftController && rightController) {
         leftController.addEventListener("triggerdown", () => this.toggleRaycaster("left"));
         rightController.addEventListener("triggerdown", () => this.toggleRaycaster("right"));
       }
     },
-    // Toggle logic for raycaster
+    update: function() {
+      this.resetRayLength("left");
+      this.resetRayLength("right");
+      this.syncRayLength("left");
+      this.syncRayLength("right");
+    },
+    tick: function() {
+      this.syncRayLength("left");
+      this.syncRayLength("right");
+    },
+    /**
+     * Hand elements
+     *
+     * Returns the cached actual ray and styled ray elements for the requested controller hand.
+     *
+     * @param {"left"|"right"} hand The controller side whose ray elements should be retrieved.
+     */
+    getHandElements: function(hand) {
+      var _a, _b;
+      const cachedHandElements = this.handElements[hand];
+      if (((_a = cachedHandElements.actualRay) == null ? void 0 : _a.isConnected) && ((_b = cachedHandElements.styledRay) == null ? void 0 : _b.isConnected)) {
+        return cachedHandElements;
+      }
+      cachedHandElements.actualRay = document.querySelector(`#${hand}-hand .actual-ray`);
+      cachedHandElements.styledRay = document.querySelector(`#${hand}-hand .styled-ray`);
+      return cachedHandElements;
+    },
+    /**
+     * Returns the distance to the closest current intersection for the given controller ray, or null when nothing is being hit.
+     *
+     * @param {"left"|"right"} hand The controller side to inspect.
+     * @returns {number|null} The nearest hit distance, if available.
+     */
+    getClosestIntersectionDistance: function(hand) {
+      var _a, _b, _c;
+      const { actualRay } = this.getHandElements(hand);
+      const raycasterComponent = (_a = actualRay == null ? void 0 : actualRay.components) == null ? void 0 : _a.raycaster;
+      if (!((_b = raycasterComponent == null ? void 0 : raycasterComponent.intersections) == null ? void 0 : _b.length)) {
+        return null;
+      }
+      return ((_c = raycasterComponent.intersections[0]) == null ? void 0 : _c.distance) ?? null;
+    },
+    /**
+     * Shortens the active raycaster and styled ray so they stop at the current hit point, while keeping a small buffer on the actual ray for reliable interaction.
+     *
+     * @param {"left"|"right"} hand The controller side whose ray should be adjusted.
+     * @param {number} intersectionDistance The current distance to the nearest hit.
+     */
+    applyIntersectionLength: function(hand, intersectionDistance) {
+      const { actualRay, styledRay } = this.getHandElements(hand);
+      const rayLength = this.data.rayLength;
+      const styledScale = styledRay == null ? void 0 : styledRay.getAttribute("scale");
+      if (!actualRay || typeof rayLength !== "number") {
+        return;
+      }
+      const buffer = Math.max(0, this.data.intersectionBuffer);
+      const adjustedFar = Math.min(rayLength, intersectionDistance + buffer);
+      actualRay.setAttribute("raycaster", "far", adjustedFar);
+      if (!styledRay || !styledScale || rayLength <= 0) {
+        return;
+      }
+      const nextScaleY = Math.min(rayLength, intersectionDistance);
+      styledRay.setAttribute("scale", { x: styledScale.x, y: nextScaleY, z: styledScale.z });
+    },
+    /**
+     * Restores the actual raycaster distance and styled-ray scale for the given controller back to the schema-defined default value.
+     *
+     * @param {"left"|"right"} hand The controller side whose ray lengths should be reset.
+     */
+    resetRayLength: function(hand) {
+      const { actualRay, styledRay } = this.getHandElements(hand);
+      const rayLength = this.data.rayLength;
+      const styledScale = styledRay == null ? void 0 : styledRay.getAttribute("scale");
+      if (actualRay && typeof rayLength === "number") {
+        actualRay.setAttribute("raycaster", "far", rayLength);
+      }
+      if (styledRay && styledScale && typeof rayLength === "number") {
+        styledRay.setAttribute("scale", { x: styledScale.x, y: rayLength, z: styledScale.z });
+      }
+    },
+    /**
+     * Updates the active ray to match the nearest current intersection, or restores the schema-defined default ray length when nothing is being hit.
+     *
+     * @param {"left"|"right"} hand The controller side whose ray should be synced.
+     */
+    syncRayLength: function(hand) {
+      const { actualRay } = this.getHandElements(hand);
+      const raycasterData = actualRay == null ? void 0 : actualRay.getAttribute("raycaster");
+      if (!actualRay || !(raycasterData == null ? void 0 : raycasterData.enabled)) {
+        return;
+      }
+      const intersectionDistance = this.getClosestIntersectionDistance(hand);
+      if (typeof intersectionDistance === "number") {
+        this.applyIntersectionLength(hand, intersectionDistance);
+        return;
+      }
+      this.resetRayLength(hand);
+    },
+    /**
+     * Toggle the raycaster
+     *
+     * If the raycaster is already enabled, it only disables it when the ray is not currently intersecting any interactable elements as we assume the user intends to interact with them. If the raycaster is disabled, it enables it and lets the component handle switching away from the other hand.
+     *
+     * @param {"left"|"right"} hand The controller side whose raycaster should be toggled.
+     */
     toggleRaycaster: function(hand) {
-      const actualRay = document.querySelector(`#${hand}-hand .actual-ray`);
-      if (actualRay.getAttribute("raycaster").enabled) {
+      var _a;
+      const { actualRay } = this.getHandElements(hand);
+      if (!actualRay) return;
+      const raycasterData = actualRay.getAttribute("raycaster") || {};
+      const raycasterComponent = actualRay.components.raycaster;
+      if (raycasterData.enabled) {
         console.log("Raycaster already active on this controller:", hand);
-        if (!actualRay.components.raycaster.intersectedEls.length) {
+        if (!((_a = raycasterComponent == null ? void 0 : raycasterComponent.intersectedEls) == null ? void 0 : _a.length)) {
           console.log("No intersection detected. Disabling raycaster on:", hand);
           this.disableRaycaster(hand);
         }
@@ -1103,26 +1724,45 @@
         this.enableRaycaster(hand);
       }
     },
-    // Disable raycaster
+    /**
+     * Disable raycaster
+     *
+     * Restores the cached default ray lengths, hides the styled ray, and then disables the actual controller raycaster.
+     *
+     * @param {"left"|"right"} hand The controller side whose raycaster should be disabled.
+     */
     disableRaycaster: function(hand) {
-      const styledRay = document.querySelector(`#${hand}-hand .styled-ray`);
-      const actualRay = document.querySelector(`#${hand}-hand .actual-ray`);
+      const { actualRay, styledRay } = this.getHandElements(hand);
+      this.resetRayLength(hand);
       styledRay == null ? void 0 : styledRay.setAttribute("visible", false);
       actualRay == null ? void 0 : actualRay.setAttribute("raycaster", "enabled", false);
     },
-    // Enable raycaster
+    /**
+     * Enable raycaster
+     *
+     * Restores the cached default ray lengths, shows the styled ray, enables the actual controller raycaster, plays the optional activation sound, syncs the ray to any current intersection, and disables the other controller's raycaster.
+     *
+     * @param {"left"|"right"} hand The controller side whose raycaster should be enabled.
+     */
     enableRaycaster: function(hand) {
-      const styledRay = document.querySelector(`#${hand}-hand .styled-ray`);
-      const actualRay = document.querySelector(`#${hand}-hand .actual-ray`);
+      const { actualRay, styledRay } = this.getHandElements(hand);
+      this.resetRayLength(hand);
       styledRay == null ? void 0 : styledRay.setAttribute("visible", true);
       actualRay == null ? void 0 : actualRay.setAttribute("raycaster", { enabled: true });
       if (styledRay) {
         this.playSound(styledRay);
       }
+      this.syncRayLength(hand);
       const otherHand = hand === "left" ? "right" : "left";
       this.disableRaycaster(otherHand);
     },
-    // Play sound
+    /**
+     * Play sound
+     *
+     * Plays the styled ray's attached sound effect if the entity has a sound component.
+     *
+     * @param {Element} styledRay The styled ray entity that may contain the sound component.
+     */
     playSound: function(styledRay) {
       let soundComp = styledRay.components.sound;
       if (soundComp) {
@@ -1130,7 +1770,7 @@
       }
     }
   });
-  const __vite_glob_0_6 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_7 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("vr-logger", {
@@ -1177,7 +1817,7 @@
       this.el.setAttribute("text", "value", this.messages.join("\n"));
     }
   });
-  const __vite_glob_0_7 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_8 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
   AFRAME.registerComponent("vr-mode-detect", {
@@ -1196,10 +1836,10 @@
       });
     }
   });
-  const __vite_glob_0_8 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
+  const __vite_glob_0_9 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
     __proto__: null
   }, Symbol.toStringTag, { value: "Module" }));
-  const components = /* @__PURE__ */ Object.assign({ "./components/_helpers/helpers.js": __vite_glob_0_0, "./components/arm-swing-movement/arm-swing-movement.js": __vite_glob_0_1, "./components/holdable/holdable.js": __vite_glob_0_2, "./components/music-player/music-player.js": __vite_glob_0_3, "./components/post-model-load-refresh/post-model-load-refresh.js": __vite_glob_0_4, "./components/raycaster-listener/raycaster-listener.js": __vite_glob_0_5, "./components/raycaster-manager/raycaster-manager.js": __vite_glob_0_6, "./components/vr-logger/vr-logger.js": __vite_glob_0_7, "./components/vr-mode-detect/vr-mode-detect.js": __vite_glob_0_8 });
+  const components = /* @__PURE__ */ Object.assign({ "./components/_helpers/helpers.js": __vite_glob_0_0, "./components/arm-swing-movement/arm-swing-movement.js": __vite_glob_0_1, "./components/holdable/holdable.js": __vite_glob_0_2, "./components/movement-speed-modifier/movement-speed-modifier.js": __vite_glob_0_3, "./components/music-player/music-player.js": __vite_glob_0_4, "./components/post-model-load-refresh/post-model-load-refresh.js": __vite_glob_0_5, "./components/raycaster-listener/raycaster-listener.js": __vite_glob_0_6, "./components/raycaster-manager/raycaster-manager.js": __vite_glob_0_7, "./components/vr-logger/vr-logger.js": __vite_glob_0_8, "./components/vr-mode-detect/vr-mode-detect.js": __vite_glob_0_9 });
   console.log("MSS A-Frame Kit Loaded", components);
   exports2.initVibration = initVibration;
   exports2.triggerHapticPattern = triggerHapticPattern;
